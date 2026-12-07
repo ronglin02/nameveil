@@ -29,6 +29,7 @@ data class RunSettings(
     val manualWorkers: Int = DEFAULT_WORKERS,
     val includeSubdirectories: Boolean = true,
     val preserveExtension: Boolean = false,
+    val directFileAccess: Boolean = true,
 )
 
 class AppController(
@@ -42,17 +43,58 @@ class AppController(
         private set
     val autoWorkers = automaticWorkers()
     val validWorkers get() = workerInput.toIntOrNull() in 1..MAX_WORKERS
+    val supportsAllFilesAccessControl: Boolean get() = platform.supportsAllFilesAccessControl
+    var hasAllFilesAccess: Boolean by mutableStateOf(platform.hasAllFilesAccess())
+        private set
+    val isDirectFileAccessActive: Boolean
+        get() = !supportsAllFilesAccessControl || (settings.directFileAccess && hasAllFilesAccess)
+
+    init {
+        platform.setDirectFileAccessEnabled(isDirectFileAccessActive)
+    }
 
     fun updateSettings(value: RunSettings) {
         if (isBusy) return
-        if (settings.includeSubdirectories != value.includeSubdirectories || settings.preserveExtension != value.preserveExtension) {
+        if (
+            settings.includeSubdirectories != value.includeSubdirectories ||
+            settings.preserveExtension != value.preserveExtension ||
+            settings.directFileAccess != value.directFileAccess
+        ) {
             invalidatePreview()
         }
         settings = value
+        platform.setDirectFileAccessEnabled(isDirectFileAccessActive)
         try {
             saveSettings(value)
         } catch (error: Exception) {
             errorMessage = "设置已在本次运行生效，保存失败：${error.message.orEmpty()}"
+        }
+    }
+
+    fun refreshAllFilesAccess() {
+        val previousActive = isDirectFileAccessActive
+        hasAllFilesAccess = platform.hasAllFilesAccess()
+        val currentActive = isDirectFileAccessActive
+        platform.setDirectFileAccessEnabled(currentActive)
+        if (previousActive != currentActive && !isBusy) {
+            invalidatePreview()
+        }
+    }
+
+    fun updateDirectFileAccess(enabled: Boolean) {
+        if (isBusy) return
+        hasAllFilesAccess = platform.hasAllFilesAccess()
+        if (enabled) {
+            updateSettings(settings.copy(directFileAccess = true))
+            if (!hasAllFilesAccess) {
+                platform.setDirectFileAccessEnabled(false)
+                if (!platform.requestAllFilesAccess()) {
+                    errorMessage = "无法打开系统权限设置，请在系统设置中手动授予所有文件访问权限。"
+                }
+            }
+        } else {
+            platform.setDirectFileAccessEnabled(false)
+            updateSettings(settings.copy(directFileAccess = false))
         }
     }
 

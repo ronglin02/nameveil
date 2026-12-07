@@ -15,6 +15,11 @@ data class StorageItem(
 )
 
 interface StorageGateway {
+    val supportsAllFilesAccessControl: Boolean get() = false
+    fun hasAllFilesAccess(): Boolean = true
+    fun requestAllFilesAccess(): Boolean = hasAllFilesAccess()
+    fun setDirectFileAccessEnabled(enabled: Boolean) {}
+
     suspend fun pickDirectory(): StorageLocation?
     suspend fun listChildren(directoryId: String): List<StorageItem>
     suspend fun readBytes(fileId: String): ByteArray

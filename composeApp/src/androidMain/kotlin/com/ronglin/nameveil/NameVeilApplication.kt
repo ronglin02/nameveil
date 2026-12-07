@@ -16,13 +16,21 @@ class NameVeilApplication : Application() {
             manualWorkers = prefs.getInt("workers", DEFAULT_WORKERS).coerceIn(1, MAX_WORKERS),
             includeSubdirectories = prefs.getBoolean("recursive", true),
             preserveExtension = prefs.getBoolean("keepExtension", false),
+            directFileAccess = prefs.getBoolean("directFileAccess", true),
         )
         AppController(storage, initialSettings = saved) { settings ->
             prefs.edit().putString("threads", settings.threadMode.name).putInt("workers", settings.manualWorkers)
                 .putBoolean("recursive", settings.includeSubdirectories).putBoolean("keepExtension", settings.preserveExtension)
+                .putBoolean("directFileAccess", settings.directFileAccess)
                 .apply()
         }
     }
 
     val executionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    fun consumeInitialAllFilesPrompt(): Boolean {
+        if (prefs.getBoolean("allFilesPrompted", false)) return false
+        prefs.edit().putBoolean("allFilesPrompted", true).apply()
+        return true
+    }
 }

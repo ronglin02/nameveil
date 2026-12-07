@@ -341,6 +341,9 @@ private fun ControlPanel(
                 if (controller.mode == OperationMode.Transform) {
                     append(if (controller.preserveExtension) " · 保留扩展名" else " · 移除扩展名")
                 }
+                if (controller.supportsAllFilesAccessControl) {
+                    append(if (controller.isDirectFileAccessActive) " · 所有文件访问" else " · SAF 兼容模式")
+                }
             }
             Row(
                 Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 4.dp),
@@ -351,6 +354,25 @@ private fun ControlPanel(
                     if (expanded) "收起设置" else "展开设置")
             }
             if (expanded) {
+                if (controller.supportsAllFilesAccessControl) {
+                    val accessDescription = when {
+                        controller.isDirectFileAccessActive ->
+                            "已开启：直接通过文件系统高速读写与改名，跳过 SAF 逐文件媒体扫描"
+                        !controller.hasAllFilesAccess ->
+                            "未授予权限，当前使用 SAF 兼容模式；打开开关可请求所有文件访问权限"
+                        else ->
+                            "已关闭：当前使用系统目录授权（SAF）兼容模式"
+                    }
+                    OptionRow(
+                        title = "所有文件访问模式",
+                        description = accessDescription,
+                        checked = controller.isDirectFileAccessActive,
+                        onCheckedChange = controller::updateDirectFileAccess,
+                        compact = compact,
+                        enabled = !controller.isBusy,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                }
                 OptionRow(
                     title = "包含子目录",
                     description = "递归处理所选目录下的所有层级",

@@ -1,382 +1,218 @@
 package com.ronglin.nameveil
 
 import android.Manifest
-import android.content.ContentResolver
-import android.content.Context
-import android.content.Intent
+import android.content.*
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
+import android.os.*
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
-import com.ronglin.nameveil.core.PlatformGateway
-import com.ronglin.nameveil.core.StorageItem
-import com.ronglin.nameveil.core.StorageLocation
-import java.nio.file.FileAlreadyExistsException
-import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.Path
-import java.nio.file.Paths
-import java.nio.file.StandardOpenOption
-import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
-import kotlin.coroutines.Continuation
-import kotlin.coroutines.resume
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
+import com.ronglin.nameveil.core.*
+import java.nio.file.*
+import kotlin.coroutines.*
+import kotlinx.coroutines.*
 
-private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
-private const val DOWNLOADS_AUTHORITY = "com.android.providers.downloads.documents"
+private const val EXT_AUTH = "com.android.externalstorage.documents"
+private const val DL_AUTH = "com.android.providers.downloads.documents"
 
 internal fun resolveDocumentPath(
-    authority: String?,
-    docId: String,
-    primaryRoot: Path,
-    documentsRoot: Path,
-    downloadsRoot: Path,
-    storageRoot: Path = Paths.get("/storage"),
-    volumeRoots: Map<String, Path> = emptyMap(),
+    authority: String?, docId: String, primaryRoot: Path, documentsRoot: Path, downloadsRoot: Path,
+    storageRoot: Path = Paths.get("/storage"), volumeRoots: Map<String, Path> = emptyMap(),
 ): Path? {
     if (docId.isBlank()) return null
     return when (authority) {
-        EXTERNAL_STORAGE_AUTHORITY -> {
-            val colon = docId.indexOf(':')
-            val volume = if (colon >= 0) docId.substring(0, colon) else docId
-            val relative = if (colon >= 0) docId.substring(colon + 1).trimStart('/') else ""
-            val base = when (volume.lowercase()) {
+        EXT_AUTH -> {
+            val i = docId.indexOf(':')
+            val vol = if (i >= 0) docId.substring(0, i) else docId
+            val rel = if (i >= 0) docId.substring(i + 1).trimStart('/') else ""
+            val base = when (vol.lowercase()) {
                 "primary" -> primaryRoot
                 "home" -> documentsRoot
-                else -> if (volume.isBlank()) return null else volumeRoots[volume.lowercase()] ?: storageRoot.resolve(volume)
+                else -> if (vol.isBlank()) return null else volumeRoots[vol.lowercase()] ?: storageRoot.resolve(vol)
             }.toAbsolutePath().normalize()
-            val resolved = if (relative.isEmpty()) base else base.resolve(relative).normalize()
-            resolved.takeIf { it.startsWith(base) }
+            (if (rel.isEmpty()) base else base.resolve(rel).normalize()).takeIf { it.startsWith(base) }
         }
-        DOWNLOADS_AUTHORITY -> when {
+        DL_AUTH -> when {
             docId == "downloads" -> downloadsRoot.toAbsolutePath().normalize()
-            docId.startsWith("raw:") -> {
-                val raw = docId.removePrefix("raw:")
-                raw.takeIf { it.isNotBlank() }?.let { Paths.get(it).toAbsolutePath().normalize() }
-            }
+            docId.startsWith("raw:") -> docId.removePrefix("raw:").takeIf { it.isNotBlank() }?.let { Paths.get(it).toAbsolutePath().normalize() }
             else -> null
         }
         else -> null
     }
 }
 
-class AndroidStorageGateway(
-    context: Context,
-) : PlatformGateway {
-    private val appContext: Context = context.applicationContext
+internal fun formatAndroidDisplayPath(path: Path, primaryRoot: Path, storageRoot: Path = Paths.get("/storage")): String {
+    val norm = path.toAbsolutePath().normalize(); val primary = primaryRoot.toAbsolutePath().normalize(); val storage = storageRoot.toAbsolutePath().normalize()
+    if (norm == primary) return "内部存储"
+    if (norm.startsWith(primary)) return "内部存储 / " + primary.relativize(norm).joinToString(" / ")
+    if (norm.startsWith(storage) && norm != storage) {
+        val rel = storage.relativize(norm); val vol = "存储卡 (${rel.getName(0)})"
+        return if (rel.nameCount == 1) vol else "$vol / " + (1 until rel.nameCount).joinToString(" / ") { rel.getName(it).toString() }
+    }
+    return norm.toString()
+}
+
+class AndroidStorageGateway(context: Context) : JvmPlatformGateway() {
+    private val appContext = context.applicationContext
     private val resolver: ContentResolver = appContext.contentResolver
-    private val secureRandom = SecureRandom()
     private var launchPicker: (() -> Unit)? = null
     private var pendingPicker: Continuation<StorageLocation?>? = null
     private var permissionRequester: (() -> Boolean)? = null
+    @Volatile private var directFileAccessEnabled = true
 
-    @Volatile
-    private var directFileAccessEnabled: Boolean = true
+    override val supportsAllFilesAccessControl get() = true
+    override val useInAppDirectoryPicker get() = useDirectFiles
+    private val useDirectFiles get() = directFileAccessEnabled && hasAllFilesAccess()
 
-    override val supportsAllFilesAccessControl: Boolean get() = true
+    override fun hasAllFilesAccess() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager()
+    else appContext.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED && appContext.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-    override fun hasAllFilesAccess(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            appContext.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED &&
-                appContext.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    override fun requestAllFilesAccess() = permissionRequester?.invoke() ?: hasAllFilesAccess()
+    override fun setDirectFileAccessEnabled(enabled: Boolean) { directFileAccessEnabled = enabled }
+
+    override fun quickRoots(): List<QuickRoot> {
+        val primary = primaryRoot()
+        return buildList {
+            add(QuickRoot("内部存储", primary.toString()))
+            listOf("Download", "Pictures", "DCIM", "Movies", "Documents").forEach { name ->
+                primary.resolve(name).takeIf { Files.isDirectory(it) && Files.isReadable(it) }?.let { add(QuickRoot(name, it.toString())) }
+            }
+            externalVolumeRoots().forEach { (uuid, dir) ->
+                if (Files.isDirectory(dir) && Files.isReadable(dir)) add(QuickRoot("存储卡 (${uuid.uppercase()})", dir.toString()))
+            }
         }
-
-    override fun requestAllFilesAccess(): Boolean = permissionRequester?.invoke() ?: hasAllFilesAccess()
-
-    override fun setDirectFileAccessEnabled(enabled: Boolean) {
-        directFileAccessEnabled = enabled
     }
 
-    private val useDirectFiles: Boolean
-        get() = directFileAccessEnabled && hasAllFilesAccess()
+    override suspend fun browseDirectory(path: String?, showHidden: Boolean): BrowsableDirectory? = withContext(Dispatchers.IO) {
+        if (!useDirectFiles) return@withContext null
+        val primary = primaryRoot()
+        val requested = path?.takeIf { it.isNotBlank() }?.let { runCatching { Paths.get(it).toAbsolutePath().normalize() }.getOrNull() }
+        val target = requested?.takeIf { Files.isDirectory(it) && Files.isReadable(it) } ?: primary
+        if (!Files.isDirectory(target) || !Files.isReadable(target)) return@withContext null
 
-    fun bindPicker(launcher: () -> Unit) {
-        launchPicker = launcher
+        val volumes = listOf(QuickRoot("内部存储", primary.toString()) to primary) +
+            externalVolumeRoots().map { (uuid, dir) -> QuickRoot("存储卡 (${uuid.uppercase()})", dir.toString()) to dir }
+        val owner = volumes.firstOrNull { target.startsWith(it.second) }
+        val parentPath = if (owner == null || target != owner.second) target.parent?.toString() else null
+        val breadcrumbs = buildList {
+            if (owner == null) add(QuickRoot(target.fileName?.toString().orEmpty().ifBlank { target.toString() }, target.toString()))
+            else {
+                add(owner.first)
+                if (target != owner.second) {
+                    var acc = owner.second
+                    owner.second.relativize(target).forEach { seg -> acc = acc.resolve(seg); add(QuickRoot(seg.toString(), acc.toString())) }
+                }
+            }
+        }
+        val subdirs = Files.newDirectoryStream(target).use { s ->
+            s.asSequence().filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) && Files.isReadable(it) }
+                .map { it.toAbsolutePath().normalize() }.filter { showHidden || !it.fileName.toString().startsWith(".") }
+                .sortedBy { it.fileName.toString().lowercase() }
+                .map { StorageLocation(it.toString(), it.fileName.toString(), formatAndroidDisplayPath(it, primary)) }.toList()
+        }
+        val label = if (owner != null && target == owner.second) owner.first.label else target.fileName?.toString().orEmpty().ifBlank { target.toString() }
+        BrowsableDirectory(StorageLocation(target.toString(), label, formatAndroidDisplayPath(target, primary)), parentPath, breadcrumbs, subdirs)
     }
 
-    fun unbindPicker(launcher: () -> Unit) {
-        if (launchPicker === launcher) launchPicker = null
-    }
-
-    fun bindPermissionRequester(requester: () -> Boolean) {
-        permissionRequester = requester
-    }
-
-    fun unbindPermissionRequester(requester: () -> Boolean) {
-        if (permissionRequester === requester) permissionRequester = null
-    }
+    fun bindPicker(l: () -> Unit) { launchPicker = l }
+    fun unbindPicker(l: () -> Unit) { if (launchPicker === l) launchPicker = null }
+    fun bindPermissionRequester(r: () -> Boolean) { permissionRequester = r }
+    fun unbindPermissionRequester(r: () -> Boolean) { if (permissionRequester === r) permissionRequester = null }
+    private fun primaryRoot() = Environment.getExternalStorageDirectory().toPath().toAbsolutePath().normalize()
+    private inline fun resolveDirect(id: String, checkUri: (Path) -> Boolean) =
+        if (!id.startsWith("content://")) Paths.get(id).toAbsolutePath().normalize() else if (useDirectFiles) resolveDirectUriPath(id)?.takeIf(checkUri) else null
 
     fun completePicker(treeUri: Uri?) {
-        val continuation = pendingPicker ?: return
-        pendingPicker = null
-        if (treeUri == null) {
-            continuation.resume(null)
-            return
-        }
-
-        runCatching {
-            resolver.takePersistableUriPermission(
-                treeUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-            )
-        }
-
-        val documentUri = DocumentsContract.buildDocumentUriUsingTree(
-            treeUri,
-            DocumentsContract.getTreeDocumentId(treeUri),
-        )
-        val localPath = resolveDirectUriPath(documentUri.toString())
-        val name = localPath?.fileName?.toString()?.takeIf { it.isNotBlank() }
-            ?: queryName(documentUri).ifBlank { "已选目录" }
-        continuation.resume(
-            StorageLocation(
-                rootId = documentUri.toString(),
-                displayName = name,
-                displayPath = localPath?.let { "Android / $it" } ?: "Android / $name",
-            ),
-        )
+        val cont = pendingPicker ?: return; pendingPicker = null
+        if (treeUri == null) { cont.resume(null); return }
+        runCatching { resolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+        val local = resolveDirectUriPath(docUri.toString())
+        val name = local?.fileName?.toString()?.takeIf { it.isNotBlank() } ?: queryCol(docUri, DocumentsContract.Document.COLUMN_DISPLAY_NAME).orEmpty().ifBlank { "已选目录" }
+        cont.resume(StorageLocation(docUri.toString(), name, local?.let { formatAndroidDisplayPath(it, primaryRoot()) } ?: "系统授权 / $name"))
     }
 
-    override suspend fun pickDirectory(): StorageLocation? = suspendCancellableCoroutine { continuation ->
+    override fun validateSavedLocation(location: StorageLocation): StorageLocation? {
+        if (!location.rootId.startsWith("content://")) {
+            if (!useDirectFiles) return null
+            val p = runCatching { Paths.get(location.rootId).toAbsolutePath().normalize() }.getOrNull() ?: return null
+            if (!Files.isDirectory(p) || !Files.isReadable(p)) return null
+            val name = location.displayName.ifBlank { p.fileName?.toString().orEmpty().ifBlank { p.toString() } }
+            return StorageLocation(p.toString(), name, formatAndroidDisplayPath(p, primaryRoot()))
+        }
+        val uri = runCatching { Uri.parse(location.rootId) }.getOrNull() ?: return null
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
+        val treeUri = DocumentsContract.buildTreeDocumentUri(uri.authority, treeId)
+        val hasGrant = resolver.persistedUriPermissions.any { it.uri == treeUri && it.isReadPermission && it.isWritePermission }
+        if (!hasGrant) return null
+        val local = resolveDirectUriPath(location.rootId)
+        if (local != null && useDirectFiles && !Files.isDirectory(local)) return null
+        if (queryCol(uri, DocumentsContract.Document.COLUMN_DOCUMENT_ID) == null) return null
+        return local?.let { location.copy(displayPath = formatAndroidDisplayPath(it, primaryRoot())) } ?: location
+    }
+
+    override suspend fun pickDirectory(): StorageLocation? = suspendCancellableCoroutine { c ->
         check(pendingPicker == null) { "已有目录选择窗口正在打开" }
         val launcher = checkNotNull(launchPicker) { "目录选择器尚未初始化" }
-        pendingPicker = continuation
-        continuation.invokeOnCancellation { pendingPicker = null }
-        launcher()
+        pendingPicker = c; c.invokeOnCancellation { pendingPicker = null }; launcher()
     }
 
     override suspend fun listChildren(directoryId: String): List<StorageItem> = withContext(Dispatchers.IO) {
-        resolveDirectDirectory(directoryId)?.let { directory ->
-            Files.newDirectoryStream(directory).use { stream ->
-                return@withContext stream.map { child ->
-                    val isDirectory = Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)
-                    StorageItem(
-                        id = child.toAbsolutePath().normalize().toString(),
-                        name = child.fileName.toString(),
-                        isDirectory = isDirectory,
-                    )
-                }.toList()
-            }
+        resolveDirect(directoryId) { Files.isDirectory(it) && Files.isReadable(it) && Files.isWritable(it) }?.let { return@withContext NioStorage.listChildren(it) }
+        val dirUri = Uri.parse(directoryId)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(dirUri, DocumentsContract.getDocumentId(dirUri))
+        val cols = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
+        buildList {
+            resolver.query(childrenUri, cols, null, null, null)?.use { c ->
+                val iId = c.getColumnIndexOrThrow(cols[0]); val iName = c.getColumnIndexOrThrow(cols[1]); val iMime = c.getColumnIndexOrThrow(cols[2])
+                while (c.moveToNext()) add(StorageItem(DocumentsContract.buildDocumentUriUsingTree(dirUri, c.getString(iId)).toString(), c.getString(iName).orEmpty(), c.getString(iMime) == DocumentsContract.Document.MIME_TYPE_DIR))
+            } ?: error("Android 无法读取该目录，请重新授权")
         }
-
-        val directoryUri = Uri.parse(directoryId)
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
-            directoryUri,
-            DocumentsContract.getDocumentId(directoryUri),
-        )
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-        )
-
-        val result = mutableListOf<StorageItem>()
-        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-            val idIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            while (cursor.moveToNext()) {
-                val childUri = DocumentsContract.buildDocumentUriUsingTree(
-                    directoryUri,
-                    cursor.getString(idIndex),
-                )
-                result += StorageItem(
-                    id = childUri.toString(),
-                    name = cursor.getString(nameIndex).orEmpty(),
-                    isDirectory = cursor.getString(mimeIndex) == DocumentsContract.Document.MIME_TYPE_DIR,
-                )
-            }
-        } ?: error("Android 无法读取该目录，请重新授权")
-        result
     }
 
     override suspend fun readBytes(fileId: String): ByteArray = withContext(Dispatchers.IO) {
-        resolveDirectReadableFile(fileId)?.let { path ->
-            return@withContext Files.readAllBytes(path)
-        }
-        resolver.openInputStream(Uri.parse(fileId))?.use { it.readBytes() }
-            ?: error("无法打开 NameVeil 配置")
+        resolveDirect(fileId) { Files.isRegularFile(it) && Files.isReadable(it) }?.let { return@withContext NioStorage.readBytes(it) }
+        resolver.openInputStream(Uri.parse(fileId))?.use { it.readBytes() } ?: error("无法打开 NameVeil 配置")
     }
 
-    override suspend fun createFile(
-        directoryId: String,
-        name: String,
-        mimeType: String,
-        content: ByteArray,
-    ): String = withContext(Dispatchers.IO) {
-        require('/' !in name) { "文件名不能包含路径分隔符" }
-        resolveDirectDirectory(directoryId)?.let { directory ->
-            val target = directory.resolve(name).normalize()
-            require(target.parent == directory) { "文件名无效：$name" }
-            try {
-                Files.write(target, content, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-            } catch (exists: FileAlreadyExistsException) {
-                throw exists
-            } catch (error: Exception) {
-                runCatching { Files.deleteIfExists(target) }
-                throw error
-            }
-            return@withContext target.toAbsolutePath().normalize().toString()
-        }
-
-        val uri = DocumentsContract.createDocument(resolver, Uri.parse(directoryId), mimeType, name)
-            ?: error("目录提供方拒绝创建 NameVeil 配置")
+    override suspend fun createFile(directoryId: String, name: String, mimeType: String, content: ByteArray): String = withContext(Dispatchers.IO) {
+        resolveDirect(directoryId) { Files.isDirectory(it) && Files.isReadable(it) && Files.isWritable(it) }?.let { return@withContext NioStorage.createFile(it, name, content) }
+        val uri = DocumentsContract.createDocument(resolver, Uri.parse(directoryId), mimeType, name) ?: error("目录提供方拒绝创建 NameVeil 配置")
         try {
-            resolver.openOutputStream(uri, "wt")?.use { it.write(content) }
+            resolver.openFileDescriptor(uri, "wt")?.let(ParcelFileDescriptor::AutoCloseOutputStream)?.use { it.write(content); runCatching { it.fd.sync() } }
                 ?: error("无法写入 NameVeil 配置")
-        } catch (error: Exception) {
-            runCatching { DocumentsContract.deleteDocument(resolver, uri) }
-            throw error
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(resolver, uri) }; throw e
         }
         uri.toString()
     }
 
     override suspend fun rename(itemId: String, newName: String): String = withContext(Dispatchers.IO) {
         require('/' !in newName) { "文件名不能包含路径分隔符" }
-        resolveDirectWritableFile(itemId)?.let { source ->
-            val parent = requireNotNull(source.parent) { "无法定位目标目录：$itemId" }
-            val target = parent.resolve(newName).normalize()
-            require(target.parent == parent) { "文件名无效：$newName" }
-            Files.move(source, target)
-            return@withContext target.toAbsolutePath().normalize().toString()
-        }
-        DocumentsContract.renameDocument(resolver, Uri.parse(itemId), newName)?.toString()
-            ?: error("目录提供方拒绝改名：$newName")
+        resolveDirect(itemId) { Files.exists(it) && it.parent?.let(Files::isWritable) == true }?.let { return@withContext NioStorage.rename(it, newName) }
+        DocumentsContract.renameDocument(resolver, Uri.parse(itemId), newName)?.toString() ?: error("目录提供方拒绝改名：$newName")
     }
 
     override suspend fun delete(fileId: String) = withContext(Dispatchers.IO) {
-        resolveDirectWritableFile(fileId)?.let { path ->
-            Files.delete(path)
-            return@withContext
-        }
+        resolveDirect(fileId) { Files.exists(it) && it.parent?.let(Files::isWritable) == true }?.let { NioStorage.delete(it); return@withContext }
         check(DocumentsContract.deleteDocument(resolver, Uri.parse(fileId))) { "目录提供方拒绝删除 NameVeil 配置" }
-    }
-
-    override fun secureRandomBytes(size: Int): ByteArray = ByteArray(size).also(secureRandom::nextBytes)
-
-    override fun encryptAesGcm(
-        plaintext: ByteArray,
-        password: String,
-        salt: ByteArray,
-        nonce: ByteArray,
-        iterations: Int,
-        associatedData: ByteArray,
-    ): ByteArray = aesGcm(Cipher.ENCRYPT_MODE, plaintext, password, salt, nonce, iterations, associatedData)
-
-    override fun decryptAesGcm(
-        ciphertext: ByteArray,
-        password: String,
-        salt: ByteArray,
-        nonce: ByteArray,
-        iterations: Int,
-        associatedData: ByteArray,
-    ): ByteArray = aesGcm(Cipher.DECRYPT_MODE, ciphertext, password, salt, nonce, iterations, associatedData)
-
-    override fun currentTimeMillis(): Long = System.currentTimeMillis()
-
-    private fun resolveDirectDirectory(idOrUri: String): Path? {
-        val path = resolveDirectPath(idOrUri) ?: return null
-        if (!idOrUri.startsWith("content://")) return path
-        return path.takeIf { Files.isDirectory(it) && Files.isReadable(it) && Files.isWritable(it) }
-    }
-
-    private fun resolveDirectReadableFile(idOrUri: String): Path? {
-        val path = resolveDirectPath(idOrUri) ?: return null
-        if (!idOrUri.startsWith("content://")) return path
-        return path.takeIf { Files.isRegularFile(it) && Files.isReadable(it) }
-    }
-
-    private fun resolveDirectWritableFile(idOrUri: String): Path? {
-        val path = resolveDirectPath(idOrUri) ?: return null
-        if (!idOrUri.startsWith("content://")) return path
-        return path.takeIf { Files.exists(it) && it.parent?.let(Files::isWritable) == true }
-    }
-
-    private fun resolveDirectPath(idOrUri: String): Path? {
-        if (!idOrUri.startsWith("content://")) {
-            return Paths.get(idOrUri).toAbsolutePath().normalize()
-        }
-        if (!useDirectFiles) return null
-        return resolveDirectUriPath(idOrUri)
     }
 
     private fun resolveDirectUriPath(uriString: String): Path? {
         val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
         if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
-        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrElse {
-            runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
-        } ?: return null
-        resolveDocumentPath(
-            authority = uri.authority,
-            docId = docId,
-            primaryRoot = Environment.getExternalStorageDirectory().toPath(),
-            documentsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS).toPath(),
-            downloadsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).toPath(),
-            volumeRoots = externalVolumeRoots(),
-        )?.let { return it }
-
-        if (uri.authority == DOWNLOADS_AUTHORITY) {
-            return queryDataPath(uri)
-        }
-        return null
+        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrElse { runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() } ?: return null
+        resolveDocumentPath(uri.authority, docId, primaryRoot(), Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS).toPath(), Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).toPath(), volumeRoots = externalVolumeRoots())?.let { return it }
+        return if (uri.authority == DL_AUTH) queryCol(uri, "_data")?.let { Paths.get(it).toAbsolutePath().normalize() } else null
     }
-
-    private fun queryDataPath(uri: Uri): Path? = runCatching {
-        resolver.query(uri, arrayOf("_data"), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val raw = cursor.getString(0)
-                if (!raw.isNullOrBlank()) Paths.get(raw).toAbsolutePath().normalize() else null
-            } else {
-                null
-            }
-        }
-    }.getOrNull()
 
     private fun externalVolumeRoots(): Map<String, Path> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyMap()
-        val manager = appContext.getSystemService(StorageManager::class.java) ?: return emptyMap()
-        return buildMap {
-            manager.storageVolumes.forEach { volume ->
-                val uuid = volume.uuid ?: return@forEach
-                val directory = volume.directory ?: return@forEach
-                put(uuid.lowercase(), directory.toPath().toAbsolutePath().normalize())
-            }
-        }
+        val mgr = appContext.getSystemService(StorageManager::class.java) ?: return emptyMap()
+        return buildMap { mgr.storageVolumes.forEach { v -> val u = v.uuid ?: return@forEach; val d = v.directory ?: return@forEach; put(u.lowercase(), d.toPath().toAbsolutePath().normalize()) } }
     }
 
-    private fun queryName(uri: Uri): String {
-        val projection = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-        return resolver.query(uri, projection, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) cursor.getString(0).orEmpty() else ""
-        }.orEmpty()
-    }
-
-    private fun aesGcm(
-        mode: Int,
-        input: ByteArray,
-        password: String,
-        salt: ByteArray,
-        nonce: ByteArray,
-        iterations: Int,
-        associatedData: ByteArray,
-    ): ByteArray {
-        val keyBytes = derivePbkdf2Sha256(password, salt, iterations)
-        return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(mode, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, nonce))
-            cipher.updateAAD(associatedData)
-            cipher.doFinal(input)
-        } finally {
-            keyBytes.fill(0)
-        }
-    }
+    private fun queryCol(uri: Uri, col: String): String? = runCatching {
+        resolver.query(uri, arrayOf(col), null, null, null)?.use { if (it.moveToFirst()) it.getString(0)?.takeIf(String::isNotBlank) else null }
+    }.getOrNull()
 }

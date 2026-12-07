@@ -1,406 +1,217 @@
 package com.ronglin.nameveil.core
 
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.time.TimeSource
 
 enum class OperationMode { Transform, Restore }
-
-data class RenameMapping(
-    val itemId: String,
-    val directoryPath: String,
-    val fromName: String,
-    val toName: String,
-)
-
+data class RenameMapping(val itemId: String, val directoryPath: String, val fromName: String, val toName: String)
 data class DirectoryPlan(
-    val directoryId: String,
-    val relativePath: String,
-    val mappings: List<RenameMapping>,
-    val configId: String? = null,
-    internal val buildPendingConfig: (() -> ByteArray)? = null,
+    val directoryId: String, val relativePath: String, val mappings: List<RenameMapping>,
+    val configId: String? = null, val password: String? = null, internal val buildPendingConfig: (() -> ByteArray)? = null,
 )
-
-data class RenamePlan(
-    val mode: OperationMode,
-    val location: StorageLocation,
-    val directories: List<DirectoryPlan>,
-) {
+data class RenamePlan(val mode: OperationMode, val location: StorageLocation, val directories: List<DirectoryPlan>, val skipped: List<String> = emptyList()) {
     val mappings: List<RenameMapping> = directories.flatMap { it.mappings }
+    /** Restore only: the password shared by every config, or null when the configs use several passwords. */
+    val recoveredPassword: String? get() = directories.mapNotNullTo(mutableSetOf()) { it.password }.singleOrNull()
 }
-
-data class OperationProgress(
-    val completedDirectories: Int,
-    val totalDirectories: Int,
-    val currentDirectory: String,
-    val completedFiles: Int,
-    val totalFiles: Int,
-)
-
-data class OperationReport(
-    val renamedFiles: Int,
-    val completedDirectories: Int,
-    val failures: List<String>,
-    val warnings: List<String>,
-    val elapsedMs: Long = 0,
-    val stagedFiles: Int = 0,
-) {
+data class OperationProgress(val completedDirectories: Int, val totalDirectories: Int, val currentDirectory: String, val completedFiles: Int, val totalFiles: Int)
+data class OperationReport(val renamedFiles: Int, val completedDirectories: Int, val failures: List<String>, val warnings: List<String>, val elapsedMs: Long = 0) {
     val isSuccess: Boolean get() = failures.isEmpty()
 }
-
 class PlanException(message: String) : IllegalStateException(message)
 
-class RenameEngine(
-    private val storage: StorageGateway,
-    private val crypto: CryptoSupport,
-    private val workers: Int = automaticWorkers(),
-) {
-    init {
-        require(workers in 1..MAX_WORKERS)
-    }
+/**
+ * Directories are independent transactions, so they run in parallel (up to [workers]); files inside one directory are
+ * renamed sequentially because file systems serialize renames within a directory anyway.
+ */
+class RenameEngine(private val storage: StorageGateway, private val crypto: CryptoSupport, private val workers: Int = automaticWorkers()) {
+    init { require(workers in 1..MAX_WORKERS) }
 
-    suspend fun createPlan(
-        location: StorageLocation,
-        mode: OperationMode,
-        password: String,
-        includeSubdirectories: Boolean,
-        preserveExtension: Boolean,
-    ): RenamePlan = coroutineScope {
-        if (password.isEmpty()) throw PlanException("请输入配置密码")
-
-        val problems = mutableListOf<String>()
+    /** Restore ignores [password]: every config carries its own recovery password. */
+    suspend fun createPlan(location: StorageLocation, mode: OperationMode, password: String, includeSubdirectories: Boolean, preserveExtension: Boolean): RenamePlan = coroutineScope {
+        val transform = mode == OperationMode.Transform
+        if (transform && password.isEmpty()) throw PlanException("请输入配置密码")
+        val batchSalt = crypto.secureRandomBytes(16)
+        val problems = mutableListOf<Pair<String, String>>()
         val plans = mutableListOf<DirectoryPlan>()
-        val pending = ArrayDeque<Deferred<Result<DirectoryPlan?>>>()
+        val pending = ArrayDeque<Deferred<Pair<String, Result<DirectoryPlan?>>>>()
+
         suspend fun collectNext() {
-            pending.removeFirst().await().fold(
-                onSuccess = { if (it != null) plans += it },
-                onFailure = { problems += it.message.orEmpty() },
-            )
+            val (path, result) = pending.removeFirst().await()
+            result.fold(onSuccess = { if (it != null) plans += it }, onFailure = { problems += path to (it.message ?: "无法读取目录") })
         }
-        walkDirectories(location, includeSubdirectories) { directory, children ->
+        walkDirectories(location, includeSubdirectories) { dir, children ->
             pending.addLast(async(Dispatchers.Default) {
-                try {
-                    Result.success(when (mode) {
-                        OperationMode.Transform -> planTransform(directory, children, password, preserveExtension)
-                        OperationMode.Restore -> planRestore(directory, children, password)
-                    })
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    Result.failure(PlanException("${directory.relativePath}：${error.message ?: "无法读取目录"}"))
-                }
+                dir.relativePath to try { Result.success(if (transform) planTransform(dir, children, password, preserveExtension, batchSalt) else planRestore(dir, children)) }
+                catch (c: CancellationException) { throw c }
+                catch (e: Exception) { Result.failure(e) }
             })
             if (pending.size >= workers) collectNext()
         }
         while (pending.isNotEmpty()) collectNext()
-
-        if (problems.isNotEmpty()) throw PlanException(problems.joinToString("\n"))
-        if (plans.isEmpty()) {
-            val message = if (mode == OperationMode.Transform) {
-                "所选范围内没有可改名的文件"
-            } else {
-                "所选范围内未发现 $CONFIG_FILE_NAME 配置"
-            }
-            throw PlanException(message)
+        val skipped = problems.groupBy({ it.second }, { it.first }).map { (reason, paths) ->
+            paths.joinToString("、", limit = 3) + (if (paths.size > 3) "（共 ${paths.size} 个目录）" else "") + "：$reason"
         }
-
-        RenamePlan(mode, location, plans)
+        if (plans.isEmpty()) throw PlanException(skipped.joinToString("\n").ifEmpty { if (transform) "所选范围内没有可改名的文件" else "所选范围内未发现 $CONFIG_FILE_NAME 配置" })
+        if (transform) crypto.prewarmKey(password, batchSalt, CONFIG_KDF_ITERATIONS)
+        RenamePlan(mode, location, plans, skipped)
     }
 
-    suspend fun recoverPassword(
-        location: StorageLocation,
-        includeSubdirectories: Boolean,
-    ): String {
-        val passwords = mutableSetOf<String>()
-        val problems = mutableListOf<String>()
-        walkDirectories(location, includeSubdirectories) { directory, children ->
-            try {
-                children
-                    .filter { !it.isDirectory && it.name in configFileNames }
-                    .forEach { config ->
-                        passwords += NameVeilConfigCodec.recoverPassword(storage.readBytes(config.id))
-                    }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                problems += "${directory.relativePath}：${error.message ?: "无法读取配置"}"
-            }
-        }
-
-        if (problems.isNotEmpty()) throw PlanException(problems.joinToString("\n"))
-        if (passwords.isEmpty()) throw PlanException("所选范围内未发现 $CONFIG_FILE_NAME 配置")
-        if (passwords.size > 1) throw PlanException("所选目录包含多组不同密码，请分别选择对应目录找回")
-        return passwords.single()
-    }
-
-    suspend fun execute(
-        plan: RenamePlan,
-        onProgress: (OperationProgress) -> Unit = {},
-    ): OperationReport {
+    suspend fun execute(plan: RenamePlan, onProgress: (OperationProgress) -> Unit = {}): OperationReport = coroutineScope {
         val start = TimeSource.Monotonic.markNow()
-        var renamedFiles = 0
-        var stagedFiles = 0
-        var completedDirectories = 0
-        val failures = mutableListOf<String>()
+        val dirs = plan.directories
+        val failures = arrayOfNulls<String>(dirs.size)
         val warnings = mutableListOf<String>()
-
-        plan.directories.forEachIndexed { index, directory ->
-            currentCoroutineContext().ensureActive()
-            fun publish(filesInDirectory: Int) {
-                onProgress(OperationProgress(index, plan.directories.size, directory.relativePath,
-                    renamedFiles + filesInDirectory, plan.mappings.size))
-            }
-            publish(0)
-            try {
-                when (plan.mode) {
-                    OperationMode.Transform -> executeTransform(directory, ::publish)
-                    OperationMode.Restore -> stagedFiles += executeRestore(directory, warnings, ::publish)
-                }
-                renamedFiles += directory.mappings.size
-                completedDirectories++
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                failures += "${directory.relativePath}：${error.message ?: "操作失败"}"
-            }
+        val lock = Mutex(); var doneFiles = 0; var doneDirs = 0
+        // completedFiles counts processed files (renamed or rolled back), so progress never goes backwards.
+        suspend fun report(dir: DirectoryPlan, files: Int, finished: Boolean = false, warning: String? = null) = lock.withLock {
+            doneFiles += files; if (finished) doneDirs++; warning?.let(warnings::add)
+            onProgress(OperationProgress(doneDirs, dirs.size, dir.relativePath, doneFiles, plan.mappings.size))
         }
-
-        onProgress(OperationProgress(plan.directories.size, plan.directories.size, "", renamedFiles, plan.mappings.size))
-        return OperationReport(renamedFiles, completedDirectories, failures, warnings, start.elapsedNow().inWholeMilliseconds, stagedFiles)
+        val queue = Channel<Int>(Channel.UNLIMITED).apply { dirs.indices.forEach { trySend(it) }; close() }
+        List(minOf(workers, dirs.size)) {
+            launch {
+                for (i in queue) {
+                    val dir = dirs[i]; var moved = 0; var warning: String? = null
+                    report(dir, 0)
+                    val onFile: suspend () -> Unit = { moved++; report(dir, 1) }
+                    try {
+                        if (plan.mode == OperationMode.Transform) executeTransform(dir, onFile) else warning = executeRestore(dir, onFile)
+                    } catch (c: CancellationException) { throw c }
+                    catch (e: Exception) { failures[i] = "${dir.relativePath}：${e.message ?: "操作失败"}" }
+                    report(dir, dir.mappings.size - moved, finished = true, warning = warning)
+                }
+            }
+        }.joinAll()
+        val succeeded = dirs.filterIndexed { i, _ -> failures[i] == null }
+        OperationReport(succeeded.sumOf { it.mappings.size }, succeeded.size, failures.filterNotNull(), warnings, start.elapsedNow().inWholeMilliseconds)
     }
 
-    private suspend fun walkDirectories(
-        location: StorageLocation,
-        recursive: Boolean,
-        visit: suspend (DirectoryRef, List<StorageItem>) -> Unit,
-    ) {
-        val remaining = ArrayDeque<DirectoryRef>()
-        remaining.addLast(DirectoryRef(location.rootId, location.displayName.ifBlank { "." }))
+    private suspend fun walkDirectories(location: StorageLocation, recursive: Boolean, visit: suspend (DirectoryRef, List<StorageItem>) -> Unit) {
+        val remaining = ArrayDeque<DirectoryRef>().apply { addLast(DirectoryRef(location.rootId, location.displayName.ifBlank { "." })) }
         while (remaining.isNotEmpty()) {
-            val directory = remaining.removeLast()
-            val children = storage.listChildren(directory.id)
-            if (recursive) {
-                children.filter { it.isDirectory }.sortedBy { it.name.lowercase() }.asReversed().forEach { child ->
-                    remaining.addLast(DirectoryRef(child.id, "${directory.relativePath}/${child.name}"))
-                }
-            }
-            visit(directory, children)
+            val dir = remaining.removeLast(); val children = storage.listChildren(dir.id)
+            if (recursive) children.filter { it.isDirectory }.sortedBy { it.name.lowercase() }.asReversed().forEach { remaining.addLast(DirectoryRef(it.id, "${dir.relativePath}/${it.name}")) }
+            visit(dir, children)
         }
     }
 
-    private fun planTransform(
-        directory: DirectoryRef,
-        children: List<StorageItem>,
-        password: String,
-        preserveExtension: Boolean,
-    ): DirectoryPlan? {
-        val markers = children.filter { !it.isDirectory && it.name in configFileNames }
-        require(markers.isEmpty()) {
-            "已存在 NameVeil 配置或未完成操作配置；请先选择“恢复文件名”"
-        }
-
+    private fun planTransform(dir: DirectoryRef, children: List<StorageItem>, password: String, preserveExt: Boolean, batchSalt: ByteArray): DirectoryPlan? {
+        require(children.none { it.name.lowercase() in configNamesCI }) { "已存在 NameVeil 配置或未完成操作配置，请先恢复" }
         val files = children.filter { !it.isDirectory }.sortedBy { it.name.lowercase() }
         if (files.isEmpty()) return null
-
-        val unavailableNames = children.mapTo(mutableSetOf()) { it.name }
-        unavailableNames += configFileNames
-        val mappings = files.map { file ->
-            val extension = if (preserveExtension) extensionOf(file.name) else ""
-            var target: String
-            do {
-                target = randomName() + extension
-            } while (!unavailableNames.add(target))
-            RenameMapping(file.id, directory.relativePath, file.name, target)
+        val unavailableCI = children.mapTo(mutableSetOf()) { it.name.lowercase() }.apply { addAll(configNamesCI) }
+        var pool = crypto.secureRandomBytes(files.size * RANDOM_LEN); var off = 0
+        fun nextName() = buildString(RANDOM_LEN) {
+            if (off + RANDOM_LEN > pool.size) { pool = crypto.secureRandomBytes(256); off = 0 }
+            repeat(RANDOM_LEN) { append(ALPHABET[pool[off++].toUByte().toInt() % ALPHABET.length]) }
         }
-
-        return DirectoryPlan(
-            directoryId = directory.id,
-            relativePath = directory.relativePath,
-            mappings = mappings,
-            buildPendingConfig = {
-                val config = NameVeilConfigPayload(
-                    createdAtEpochMs = crypto.currentTimeMillis(),
-                    entries = mappings.map { StoredNameMapping(it.toName, it.fromName) },
-                )
-                NameVeilConfigCodec.encrypt(config, password, crypto)
-            },
-        )
+        val mappings = files.map { f ->
+            // Only short extensions are kept so the target always fits the 255-byte file-name limit.
+            val dot = f.name.lastIndexOf('.')
+            val ext = if (preserveExt && dot > 0 && f.name.length - dot in 2..MAX_EXTENSION) f.name.substring(dot) else ""
+            var target: String
+            do { target = nextName() + ext } while (!unavailableCI.add(target.lowercase()))
+            RenameMapping(f.id, dir.relativePath, f.name, target)
+        }
+        return DirectoryPlan(dir.id, dir.relativePath, mappings) {
+            NameVeilConfigCodec.encrypt(NameVeilConfigPayload(crypto.currentTimeMillis(), mappings.map { StoredNameMapping(it.toName, it.fromName) }), password, crypto, batchSalt)
+        }
     }
 
-    private suspend fun planRestore(directory: DirectoryRef, children: List<StorageItem>, password: String): DirectoryPlan? {
-        val configs = children.filter { !it.isDirectory && it.name in configFileNames }
+    private suspend fun planRestore(dir: DirectoryRef, children: List<StorageItem>): DirectoryPlan? {
+        val configs = children.filter { !it.isDirectory && it.name.lowercase() in configNamesCI }
         if (configs.isEmpty()) return null
         require(configs.size == 1) { "发现多个 NameVeil 配置，无法判断应使用哪一份" }
-
-        val configFile = configs.single()
-        val entries = NameVeilConfigCodec.decrypt(storage.readBytes(configFile.id), password, crypto).entries
-
-        require(entries.isNotEmpty()) { "配置中没有文件记录" }
-        require(entries.map { it.currentName }.distinct().size == entries.size) { "配置包含重复的当前文件名" }
-        require(entries.map { it.originalName }.distinct().size == entries.size) { "配置包含重复的原始文件名" }
-
-        val filesByName = children.filter { !it.isDirectory }.associateBy { it.name }
-        val currentNames = entries.mapTo(mutableSetOf()) { it.currentName }
-        val mappings = entries.mapNotNull { entry ->
-            val source = filesByName[entry.currentName]
-            val existingTarget = filesByName[entry.originalName]
-
-            if (source == null) {
-                // A pending configuration can survive a process/device shutdown. Files
-                // that still have their original name were never transformed, so they
-                // are already restored and must not make recovery impossible.
-                require(existingTarget != null && entry.originalName !in currentNames) {
-                    "找不到配置记录的文件：${entry.currentName}（原名：${entry.originalName}）"
-                }
-                null
-            } else {
-                // Overlapping source and target names are staged before the final rename.
-                require(existingTarget == null || existingTarget.name in currentNames) {
-                    "原始文件名已被占用：${entry.originalName}"
-                }
-                RenameMapping(source.id, directory.relativePath, entry.currentName, entry.originalName)
-            }
+        val cfg = configs.single()
+        val files = children.filter { !it.isDirectory && it.id != cfg.id }
+        val bytes = storage.readBytes(cfg.id)
+        val (password, entries) = try {
+            NameVeilConfigCodec.recoverPassword(bytes).let { it to NameVeilConfigCodec.decrypt(bytes, it, crypto).entries }
+        } catch (e: Exception) {
+            // The pending config is synced to disk before the first rename, so an unreadable one means nothing was renamed.
+            require(cfg.name.lowercase() == PENDING_CONFIG_FILE_NAME.lowercase() && files.none { looksGenerated(it.name) }) { e.message ?: "配置已损坏" }
+            return DirectoryPlan(dir.id, dir.relativePath, emptyList(), configId = cfg.id)
         }
+        require(entries.isNotEmpty()) { "配置中没有文件记录" }
+        require(entries.distinctBy { it.currentName.lowercase() }.size == entries.size) { "配置包含重复的当前文件名" }
+        require(entries.distinctBy { it.originalName }.size == entries.size) { "配置包含重复的原始文件名" }
+        val originals = entries.mapTo(HashSet()) { it.originalName }
+        val originalsCI = originals.mapTo(HashSet()) { it.lowercase() }
+        require(entries.none { it.currentName.lowercase() in originalsCI }) { "配置中的当前文件名与原始文件名重叠，不是 NameVeil 生成的配置" }
 
-        return DirectoryPlan(
-            directoryId = directory.id,
-            relativePath = directory.relativePath,
-            mappings = mappings,
-            configId = configFile.id,
-        )
+        val dirsCI = children.filter { it.isDirectory }.mapTo(mutableSetOf()) { it.name.lowercase() }
+        val byExact = files.associateBy { it.name }; val byLower = files.associateBy { it.name.lowercase() }
+        // On case-sensitive file systems a restored "a.txt" does not occupy the target "A.txt" of another entry.
+        fun occupant(name: String) = byExact[name] ?: byLower[name.lowercase()]?.takeIf { it.name !in originals }
+        val mappings = entries.mapNotNull { e ->
+            val origCI = e.originalName.lowercase()
+            require(origCI !in dirsCI && origCI !in configNamesCI) { "原始文件名已被占用：${e.originalName}" }
+            val src = byExact[e.currentName] ?: byLower[e.currentName.lowercase()]
+            val occupied = occupant(e.originalName) != null
+            if (src == null) { require(occupied) { "找不到配置记录的文件：${e.currentName}（原名：${e.originalName}）" }; null }
+            else { require(!occupied) { "原始文件名已被占用：${e.originalName}" }; RenameMapping(src.id, dir.relativePath, src.name, e.originalName) }
+        }
+        return DirectoryPlan(dir.id, dir.relativePath, mappings, cfg.id, password)
     }
 
-    private suspend fun executeTransform(plan: DirectoryPlan, onFiles: (Int) -> Unit) {
-        val configBytes = requireNotNull(plan.buildPendingConfig).invoke()
+    private suspend fun executeTransform(plan: DirectoryPlan, onFile: suspend () -> Unit) {
+        val bytes = requireNotNull(plan.buildPendingConfig).invoke()
         currentCoroutineContext().ensureActive()
-        val pendingId = withContext(NonCancellable) {
-            storage.createFile(plan.directoryId, PENDING_CONFIG_FILE_NAME, "application/octet-stream", configBytes)
-        }
-        val states = plan.mappings.map(::RenameState)
+        val pendingId = withContext(NonCancellable) { storage.createFile(plan.directoryId, PENDING_CONFIG_FILE_NAME, "application/octet-stream", bytes) }
+        applyMappings(plan, onFile, commit = { storage.rename(pendingId, CONFIG_FILE_NAME) }, afterRollback = { storage.delete(pendingId) })
+    }
 
+    /** Returns a warning when the names were restored but the config could not be removed. */
+    private suspend fun executeRestore(plan: DirectoryPlan, onFile: suspend () -> Unit): String? {
+        applyMappings(plan, onFile)
+        return runCatching { withContext(NonCancellable) { verifyNames(plan.directoryId, plan.mappings.map { it.toName }); storage.delete(requireNotNull(plan.configId)) } }
+            .exceptionOrNull()?.let { "${plan.relativePath}：文件名已恢复，但 NameVeil 配置未删除（${it.message}）" }
+    }
+
+    /** Renames every mapping, then runs [commit]; on any failure rolls back and runs [afterRollback] only if the rollback is verified. */
+    private suspend fun applyMappings(plan: DirectoryPlan, onFile: suspend () -> Unit, commit: suspend () -> Unit = {}, afterRollback: suspend () -> Unit = {}) {
+        val states = plan.mappings.map(::RenameState)
         try {
-            renameInBatches(states, onFiles) { it.mapping.toName }
-            currentCoroutineContext().ensureActive()
-            withContext(NonCancellable) { storage.rename(pendingId, CONFIG_FILE_NAME) }
+            for (s in states) {
+                currentCoroutineContext().ensureActive()
+                // NonCancellable: a rename that reached the file system must be recorded, otherwise rollback would miss it.
+                s.currentId = withContext(NonCancellable) { storage.rename(s.currentId, s.mapping.toName) }
+                s.moved = true
+                onFile()
+            }
+            withContext(NonCancellable) { commit() }
         } catch (error: Exception) {
-            val rollbackErrors = withContext(NonCancellable) {
-                val errors = rollback(states, staged = false)
-                if (errors.isEmpty()) {
-                    try {
-                        storage.delete(pendingId)
-                    } catch (deleteError: Exception) {
-                        errors += "无法删除 pending 配置：${deleteError.message}"
-                    }
-                }
+            val errors = withContext(NonCancellable) {
+                val errors = mutableListOf<String>()
+                states.asReversed().filter { it.moved }.forEach { s -> runCatching { storage.rename(s.currentId, s.mapping.fromName) }.onFailure { errors += "${s.mapping.fromName}：${it.message}" } }
+                if (errors.isEmpty()) runCatching { verifyNames(plan.directoryId, plan.mappings.map { it.fromName }); afterRollback() }.onFailure { errors += it.message.orEmpty() }
                 errors
             }
             if (error is CancellationException) throw error
-            val suffix = if (rollbackErrors.isEmpty()) "" else "；回滚异常：${rollbackErrors.joinToString("；")}" 
-            throw IllegalStateException("改名未完成，已尝试回滚：${error.message}$suffix", error)
+            throw IllegalStateException("操作未完成，已回滚：${error.message}" + if (errors.isEmpty()) "" else "；回滚异常：${errors.joinToString("；")}", error)
         }
     }
 
-    private suspend fun executeRestore(plan: DirectoryPlan, warnings: MutableList<String>, onFiles: (Int) -> Unit): Int {
-        val states = plan.mappings.map(::RenameState)
-        val targets = plan.mappings.mapTo(mutableSetOf()) { it.toName.lowercase() }
-        val blocking = states.filter { it.mapping.fromName.lowercase() in targets }
-        try {
-            renameInBatches(blocking, {}) { ".NAMEVEIL.restore.${randomName()}" }
-            renameInBatches(states, onFiles) { it.mapping.toName }
-        } catch (error: Exception) {
-            val rollbackErrors = withContext(NonCancellable) { rollback(states, staged = blocking.isNotEmpty()) }
-            if (error is CancellationException) throw error
-            val suffix = if (rollbackErrors.isEmpty()) "" else "；回滚异常：${rollbackErrors.joinToString("；")}" 
-            throw IllegalStateException("恢复未完成，已尝试回滚：${error.message}$suffix", error)
-        }
-
-        try {
-            withContext(NonCancellable) { storage.delete(requireNotNull(plan.configId)) }
-        } catch (error: Exception) {
-            warnings += "${plan.relativePath}：文件名已恢复，但 NameVeil 配置删除失败（${error.message}）"
-        }
-        return blocking.size
+    /** Re-lists the directory so config files are only deleted when the names on disk match what we expect. */
+    private suspend fun verifyNames(directoryId: String, expected: List<String>) {
+        val names = storage.listChildren(directoryId).mapTo(HashSet()) { it.name }
+        val missing = expected.filter { it !in names }
+        check(missing.isEmpty()) { "校验失败，未找到：${missing.joinToString("、", limit = 5)}" }
     }
 
-    // Await every started storage operation (including its returned SAF ID) before rollback.
-    private suspend fun renameInBatches(
-        states: List<RenameState>,
-        onFiles: (Int) -> Unit,
-        target: (RenameState) -> String,
-    ) {
-        for (start in states.indices step workers) {
-            currentCoroutineContext().ensureActive()
-            val end = minOf(start + workers, states.size)
-            val failures = withContext(NonCancellable) {
-                (start until end).map { index ->
-                    async {
-                        val state = states[index]
-                        try {
-                            state.currentId = storage.rename(state.currentId, target(state))
-                            state.moved = true
-                            null
-                        } catch (error: Exception) {
-                            error
-                        }
-                    }
-                }.awaitAll()
-            }
-            failures.firstOrNull { it != null }?.let { throw it }
-            onFiles(end)
-        }
-    }
-
-    private suspend fun rollback(states: List<RenameState>, staged: Boolean): MutableList<String> {
-        val errors = mutableListOf<String>()
-        val moved = states.asReversed().filter { it.moved }
-        if (staged) {
-            for (state in moved) {
-                try {
-                    state.currentId = storage.rename(state.currentId, ".NAMEVEIL.rollback.${randomName()}")
-                } catch (error: Exception) {
-                    errors += "无法准备回滚 ${state.mapping.fromName}：${error.message}"
-                }
-            }
-        }
-        for (state in moved) {
-            try {
-                storage.rename(state.currentId, state.mapping.fromName)
-            } catch (error: Exception) {
-                errors += "${state.mapping.fromName}：${error.message}"
-            }
-        }
-        return errors
-    }
-
-    private fun randomName(): String {
-        val alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-        return buildString(20) {
-            crypto.secureRandomBytes(20).forEach { byte ->
-                append(alphabet[byte.toUByte().toInt() % alphabet.length])
-            }
-        }
-    }
-
-    private fun extensionOf(name: String): String {
-        val dot = name.lastIndexOf('.')
-        return if (dot > 0 && dot < name.lastIndex) name.substring(dot) else ""
-    }
+    private fun looksGenerated(name: String) =
+        name.length >= RANDOM_LEN && (name.length == RANDOM_LEN || name[RANDOM_LEN] == '.') && name.take(RANDOM_LEN).all { it in ALPHABET }
 
     private data class DirectoryRef(val id: String, val relativePath: String)
-    private class RenameState(val mapping: RenameMapping) {
-        var currentId = mapping.itemId
-        var moved = false
-    }
-
+    private class RenameState(val mapping: RenameMapping) { var currentId = mapping.itemId; var moved = false }
     private companion object {
-        val configFileNames = setOf(CONFIG_FILE_NAME, PENDING_CONFIG_FILE_NAME)
+        const val RANDOM_LEN = 20
+        const val MAX_EXTENSION = 16
+        const val ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        val configNamesCI = setOf(CONFIG_FILE_NAME.lowercase(), PENDING_CONFIG_FILE_NAME.lowercase())
     }
 }

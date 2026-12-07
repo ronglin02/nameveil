@@ -45,7 +45,7 @@ class RenameEngineTest {
     }
 
     @Test
-    fun singleDirectoryUsesBoundedParallelIoAndRestoresEachFileInOneMove() = runTest {
+    fun singleDirectoryRenamesSequentiallyAndRestoresEachFileInOneMove() = runTest {
         val storage = MemoryStorage()
         repeat(13) { storage.addFile("photo-$it.jpg", "data-$it") }
         var active = 0
@@ -69,7 +69,7 @@ class RenameEngineTest {
             peak = 0
             moves = 0
             assertTrue(engine.execute(plan) { counts += it.completedFiles }.isSuccess)
-            assertEquals(workers, peak)
+            assertEquals(1, peak) // files inside one directory are renamed one at a time
             assertEquals(if (mode == OperationMode.Restore) 13 else 14, moves)
             assertTrue(counts.any { it in 1..12 })
             assertEquals(counts.sorted(), counts)
@@ -104,30 +104,32 @@ class RenameEngineTest {
     }
 
     @Test
-    fun failedParallelRestorePreservesSwapAndCanBeRetried() = runTest {
+    fun overlappingConfigIsRejectedWithoutTouchingFiles() = runTest {
         val crypto = FakeCrypto()
         val storage = MemoryStorage().apply {
-            addFile("a", "first")
-            addFile("b", "second")
-            addFile("c", "third")
-            val payload = NameVeilConfigPayload(0, listOf(
-                StoredNameMapping("a", "b"), StoredNameMapping("b", "a"), StoredNameMapping("c", "photo.jpg"),
-            ))
-            addBytes(CONFIG_FILE_NAME, NameVeilConfigCodec.encrypt(payload, "pw", crypto))
+            addFile("a", "first"); addFile("b", "second")
+            addBytes(CONFIG_FILE_NAME, NameVeilConfigCodec.encrypt(NameVeilConfigPayload(0, listOf(StoredNameMapping("a", "b"), StoredNameMapping("b", "a"))), "pw", crypto))
+        }
+        val error = assertFailsWith<PlanException> { RenameEngine(storage, crypto).createPlan(storage.location, OperationMode.Restore, "", false, false) }
+        assertTrue(error.message.orEmpty().contains("重叠"))
+        assertEquals(setOf("a", "b", CONFIG_FILE_NAME), storage.fileNames())
+    }
+
+    @Test
+    fun failedRestoreRollsBackAndCanBeRetried() = runTest {
+        val crypto = FakeCrypto()
+        val storage = MemoryStorage().apply {
+            addFile("x1", "first"); addFile("x2", "second")
+            addBytes(CONFIG_FILE_NAME, NameVeilConfigCodec.encrypt(NameVeilConfigPayload(0, listOf(StoredNameMapping("x1", "one.jpg"), StoredNameMapping("x2", "two.jpg"))), "pw", crypto))
         }
         val engine = RenameEngine(storage, crypto)
-        val plan = engine.createPlan(storage.location, OperationMode.Restore, "pw", false, false)
-        storage.failRenameAt = 3 // The other final rename in this batch succeeds.
+        val plan = engine.createPlan(storage.location, OperationMode.Restore, "", false, false)
+        storage.failRenameAt = 2
         assertFalse(engine.execute(plan).isSuccess)
-        assertEquals(setOf("a", "b", "c", CONFIG_FILE_NAME), storage.fileNames())
-        assertEquals("first", storage.readBytes("/root/a").decodeToString())
-        assertEquals("second", storage.readBytes("/root/b").decodeToString())
-        val report = engine.execute(engine.createPlan(storage.location, OperationMode.Restore, "pw", false, false))
-        assertTrue(report.isSuccess)
-        assertEquals(2, report.stagedFiles)
-        assertEquals("third", storage.readBytes("/root/photo.jpg").decodeToString())
-        assertEquals("first", storage.readBytes("/root/b").decodeToString())
-        assertEquals("second", storage.readBytes("/root/a").decodeToString())
+        assertEquals(setOf("x1", "x2", CONFIG_FILE_NAME), storage.fileNames())
+        assertTrue(engine.execute(engine.createPlan(storage.location, OperationMode.Restore, "", false, false)).isSuccess)
+        assertEquals("first", storage.readBytes("/root/one.jpg").decodeToString())
+        assertEquals(setOf("one.jpg", "two.jpg"), storage.fileNames())
     }
 
     @Test
@@ -158,31 +160,28 @@ class RenameEngineTest {
         assertFalse(encryptedConfig.contains("photo one.jpg"))
         assertTrue(CONFIG_FILE_NAME in storage.fileNames())
         assertFalse("photo one.jpg" in storage.fileNames())
-        assertEquals("secret", engine.recoverPassword(storage.location, false))
-
         val restore = engine.createPlan(
             storage.location,
             OperationMode.Restore,
-            password = "secret",
+            password = "",
             includeSubdirectories = false,
             preserveExtension = true,
         )
+        assertEquals("secret", restore.recoveredPassword)
         assertTrue(engine.execute(restore).isSuccess)
         assertEquals(setOf("photo one.jpg", "notes.txt"), storage.fileNames())
     }
 
     @Test
-    fun wrongPasswordDoesNotProducePlan() = runTest {
+    fun restoreIgnoresTypedPasswordAndUsesStoredOne() = runTest {
         val storage = MemoryStorage().apply { addFile("document.pdf", "pdf") }
-        val crypto = FakeCrypto()
-        val engine = RenameEngine(storage, crypto)
-        val plan = engine.createPlan(storage.location, OperationMode.Transform, "right", false, true)
-        engine.execute(plan)
+        val engine = RenameEngine(storage, FakeCrypto())
+        engine.execute(engine.createPlan(storage.location, OperationMode.Transform, "right", false, true))
 
-        val error = assertFailsWith<PlanException> {
-            engine.createPlan(storage.location, OperationMode.Restore, "wrong", false, true)
-        }
-        assertTrue(error.message.orEmpty().contains("密码"))
+        val restore = engine.createPlan(storage.location, OperationMode.Restore, "wrong", false, true)
+        assertEquals("right", restore.recoveredPassword)
+        assertTrue(engine.execute(restore).isSuccess)
+        assertEquals(setOf("document.pdf"), storage.fileNames())
     }
 
     @Test
@@ -304,7 +303,7 @@ private class MemoryStorage : StorageGateway {
 
     override suspend fun listChildren(directoryId: String): List<StorageItem> = nodes.values
         .filter { it.parentId == directoryId }
-        .map { StorageItem(it.id, it.name, it.isDirectory, it.content.size.toLong()) }
+        .map { StorageItem(it.id, it.name, it.isDirectory) }
 
     override suspend fun readBytes(fileId: String): ByteArray = requireNotNull(nodes[fileId]).content
 

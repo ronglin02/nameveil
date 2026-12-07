@@ -105,6 +105,10 @@ android {
 
     buildTypes {
         getByName("release") {
+            // R8 shrinks the APK from ~11 MB to ~1.5 MB (material-icons-extended is mostly unused).
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }

@@ -6,7 +6,7 @@
 
 <p align="center">完全离线、可预览、可恢复的跨平台文件名隐匿工具</p>
 
-[1.1.0 更新日志](CHANGELOG.md)
+[1.2.0 更新日志](CHANGELOG.md)
 
 NameVeil 支持 Android、Windows、Linux 桌面，以及没有 GUI 的 Linux 服务器。它把目录中的文件改成无扩展名的 20 位随机名称，并把恢复配置保存在文件所在目录；复制完整目录到另一台客户端后即可继续恢复。
 

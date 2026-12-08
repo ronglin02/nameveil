@@ -14,8 +14,8 @@ data class DirectoryPlan(
 )
 data class RenamePlan(val mode: OperationMode, val location: StorageLocation, val directories: List<DirectoryPlan>, val skipped: List<String> = emptyList()) {
     val mappings: List<RenameMapping> = directories.flatMap { it.mappings }
-    /** Restore only: the password shared by every config, or null when the configs use several passwords. */
-    val recoveredPassword: String? get() = directories.mapNotNullTo(mutableSetOf()) { it.password }.singleOrNull()
+    /** Restore only: the distinct passwords stored in the configs (empty when only corrupt pending configs are cleaned). */
+    val passwords: Set<String> get() = directories.mapNotNullTo(mutableSetOf()) { it.password }
 }
 data class OperationProgress(val completedDirectories: Int, val totalDirectories: Int, val currentDirectory: String, val completedFiles: Int, val totalFiles: Int)
 data class OperationReport(val renamedFiles: Int, val completedDirectories: Int, val failures: List<String>, val warnings: List<String>, val elapsedMs: Long = 0) {
@@ -43,7 +43,7 @@ class RenameEngine(private val storage: StorageGateway, private val crypto: Cryp
             val (path, result) = pending.removeFirst().await()
             result.fold(onSuccess = { if (it != null) plans += it }, onFailure = { problems += path to (it.message ?: "无法读取目录") })
         }
-        walkDirectories(location, includeSubdirectories) { dir, children ->
+        walkDirectories(location, includeSubdirectories, onError = { path, message -> problems += path to message }) { dir, children ->
             pending.addLast(async(Dispatchers.Default) {
                 dir.relativePath to try { Result.success(if (transform) planTransform(dir, children, password, preserveExtension, batchSalt) else planRestore(dir, children)) }
                 catch (c: CancellationException) { throw c }
@@ -56,7 +56,6 @@ class RenameEngine(private val storage: StorageGateway, private val crypto: Cryp
             paths.joinToString("、", limit = 3) + (if (paths.size > 3) "（共 ${paths.size} 个目录）" else "") + "：$reason"
         }
         if (plans.isEmpty()) throw PlanException(skipped.joinToString("\n").ifEmpty { if (transform) "所选范围内没有可改名的文件" else "所选范围内未发现 $CONFIG_FILE_NAME 配置" })
-        if (transform) crypto.prewarmKey(password, batchSalt, CONFIG_KDF_ITERATIONS)
         RenamePlan(mode, location, plans, skipped)
     }
 
@@ -90,10 +89,12 @@ class RenameEngine(private val storage: StorageGateway, private val crypto: Cryp
         OperationReport(succeeded.sumOf { it.mappings.size }, succeeded.size, failures.filterNotNull(), warnings, start.elapsedNow().inWholeMilliseconds)
     }
 
-    private suspend fun walkDirectories(location: StorageLocation, recursive: Boolean, visit: suspend (DirectoryRef, List<StorageItem>) -> Unit) {
+    /** An unreadable directory (e.g. Android/data, System Volume Information) is reported via [onError] and skipped. */
+    private suspend fun walkDirectories(location: StorageLocation, recursive: Boolean, onError: (String, String) -> Unit, visit: suspend (DirectoryRef, List<StorageItem>) -> Unit) {
         val remaining = ArrayDeque<DirectoryRef>().apply { addLast(DirectoryRef(location.rootId, location.displayName.ifBlank { "." })) }
         while (remaining.isNotEmpty()) {
-            val dir = remaining.removeLast(); val children = storage.listChildren(dir.id)
+            val dir = remaining.removeLast()
+            val children = try { storage.listChildren(dir.id) } catch (c: CancellationException) { throw c } catch (e: Exception) { onError(dir.relativePath, "无法读取目录（${e.message ?: e::class.simpleName}）"); continue }
             if (recursive) children.filter { it.isDirectory }.sortedBy { it.name.lowercase() }.asReversed().forEach { remaining.addLast(DirectoryRef(it.id, "${dir.relativePath}/${it.name}")) }
             visit(dir, children)
         }
@@ -131,6 +132,8 @@ class RenameEngine(private val storage: StorageGateway, private val crypto: Cryp
         val bytes = storage.readBytes(cfg.id)
         val (password, entries) = try {
             NameVeilConfigCodec.recoverPassword(bytes).let { it to NameVeilConfigCodec.decrypt(bytes, it, crypto).entries }
+        } catch (e: UnsupportedConfigException) {
+            throw e // a config from a newer version is never treated as corrupt
         } catch (e: Exception) {
             // The pending config is synced to disk before the first rename, so an unreadable one means nothing was renamed.
             require(cfg.name.lowercase() == PENDING_CONFIG_FILE_NAME.lowercase() && files.none { looksGenerated(it.name) }) { e.message ?: "配置已损坏" }
@@ -142,15 +145,16 @@ class RenameEngine(private val storage: StorageGateway, private val crypto: Cryp
         val originals = entries.mapTo(HashSet()) { it.originalName }
         val originalsCI = originals.mapTo(HashSet()) { it.lowercase() }
         require(entries.none { it.currentName.lowercase() in originalsCI }) { "配置中的当前文件名与原始文件名重叠，不是 NameVeil 生成的配置" }
+        require(!storage.caseInsensitiveNames || originalsCI.size == entries.size) { "配置中有仅大小写不同的原始文件名（如 a.txt 与 A.txt），当前系统无法同时保存，请在 Linux 等区分大小写的系统上恢复" }
 
         val dirsCI = children.filter { it.isDirectory }.mapTo(mutableSetOf()) { it.name.lowercase() }
-        val byExact = files.associateBy { it.name }; val byLower = files.associateBy { it.name.lowercase() }
+        val byExact = files.associateBy { it.name }; val byLower = files.groupBy { it.name.lowercase() }
         // On case-sensitive file systems a restored "a.txt" does not occupy the target "A.txt" of another entry.
-        fun occupant(name: String) = byExact[name] ?: byLower[name.lowercase()]?.takeIf { it.name !in originals }
+        fun occupant(name: String) = byExact[name] ?: byLower[name.lowercase()]?.firstOrNull { it.name !in originals }
         val mappings = entries.mapNotNull { e ->
             val origCI = e.originalName.lowercase()
             require(origCI !in dirsCI && origCI !in configNamesCI) { "原始文件名已被占用：${e.originalName}" }
-            val src = byExact[e.currentName] ?: byLower[e.currentName.lowercase()]
+            val src = byExact[e.currentName] ?: byLower[e.currentName.lowercase()]?.singleOrNull()
             val occupied = occupant(e.originalName) != null
             if (src == null) { require(occupied) { "找不到配置记录的文件：${e.currentName}（原名：${e.originalName}）" }; null }
             else { require(!occupied) { "原始文件名已被占用：${e.originalName}" }; RenameMapping(src.id, dir.relativePath, src.name, e.originalName) }
@@ -168,8 +172,11 @@ class RenameEngine(private val storage: StorageGateway, private val crypto: Cryp
     /** Returns a warning when the names were restored but the config could not be removed. */
     private suspend fun executeRestore(plan: DirectoryPlan, onFile: suspend () -> Unit): String? {
         applyMappings(plan, onFile)
-        return runCatching { withContext(NonCancellable) { verifyNames(plan.directoryId, plan.mappings.map { it.toName }); storage.delete(requireNotNull(plan.configId)) } }
-            .exceptionOrNull()?.let { "${plan.relativePath}：文件名已恢复，但 NameVeil 配置未删除（${it.message}）" }
+        // Names that do not match on disk (e.g. a provider appended " (1)") are a failure: the config stays for another try.
+        runCatching { withContext(NonCancellable) { verifyNames(plan.directoryId, plan.mappings.map { it.toName }) } }
+            .onFailure { throw IllegalStateException("改名后核对失败，已保留 NameVeil 配置：${it.message}", it) }
+        return runCatching { withContext(NonCancellable) { storage.delete(requireNotNull(plan.configId)) } }
+            .exceptionOrNull()?.let { "${plan.relativePath}：文件名已恢复，但 NameVeil 配置删除失败（${it.message}）" }
     }
 
     /** Renames every mapping, then runs [commit]; on any failure rolls back and runs [afterRollback] only if the rollback is verified. */

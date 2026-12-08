@@ -61,6 +61,7 @@ class AndroidStorageGateway(context: Context) : JvmPlatformGateway() {
     @Volatile private var directFileAccessEnabled = true
 
     override val supportsAllFilesAccessControl get() = true
+    override val caseInsensitiveNames get() = true
     override val useInAppDirectoryPicker get() = useDirectFiles
     private val useDirectFiles get() = directFileAccessEnabled && hasAllFilesAccess()
 
@@ -136,7 +137,8 @@ class AndroidStorageGateway(context: Context) : JvmPlatformGateway() {
         if (!location.rootId.startsWith("content://")) {
             if (!useDirectFiles) return null
             val p = runCatching { Paths.get(location.rootId).toAbsolutePath().normalize() }.getOrNull() ?: return null
-            if (!Files.isDirectory(p) || !Files.isReadable(p)) return null
+            // Some devices mount SD cards read-only for direct paths even with all-files access; those need SAF.
+            if (!Files.isDirectory(p) || !Files.isReadable(p) || !Files.isWritable(p)) return null
             val name = location.displayName.ifBlank { p.fileName?.toString().orEmpty().ifBlank { p.toString() } }
             return StorageLocation(p.toString(), name, formatAndroidDisplayPath(p, primaryRoot()))
         }
@@ -172,7 +174,7 @@ class AndroidStorageGateway(context: Context) : JvmPlatformGateway() {
 
     override suspend fun readBytes(fileId: String): ByteArray = withContext(Dispatchers.IO) {
         resolveDirect(fileId) { Files.isRegularFile(it) && Files.isReadable(it) }?.let { return@withContext NioStorage.readBytes(it) }
-        resolver.openInputStream(Uri.parse(fileId))?.use { it.readBytes() } ?: error("无法打开 NameVeil 配置")
+        resolver.openInputStream(Uri.parse(fileId))?.use { it.readLimited() } ?: error("无法打开 NameVeil 配置")
     }
 
     override suspend fun createFile(directoryId: String, name: String, mimeType: String, content: ByteArray): String = withContext(Dispatchers.IO) {

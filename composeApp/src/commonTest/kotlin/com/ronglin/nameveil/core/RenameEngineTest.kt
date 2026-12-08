@@ -167,7 +167,7 @@ class RenameEngineTest {
             includeSubdirectories = false,
             preserveExtension = true,
         )
-        assertEquals("secret", restore.recoveredPassword)
+        assertEquals(setOf("secret"), restore.passwords)
         assertTrue(engine.execute(restore).isSuccess)
         assertEquals(setOf("photo one.jpg", "notes.txt"), storage.fileNames())
     }
@@ -179,7 +179,7 @@ class RenameEngineTest {
         engine.execute(engine.createPlan(storage.location, OperationMode.Transform, "right", false, true))
 
         val restore = engine.createPlan(storage.location, OperationMode.Restore, "wrong", false, true)
-        assertEquals("right", restore.recoveredPassword)
+        assertEquals(setOf("right"), restore.passwords)
         assertTrue(engine.execute(restore).isSuccess)
         assertEquals(setOf("document.pdf"), storage.fileNames())
     }

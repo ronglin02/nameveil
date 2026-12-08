@@ -23,32 +23,21 @@ internal fun derivePbkdf2Sha256(password: String, salt: ByteArray, iterations: I
 
 private data class KeyCacheKey(val password: String, val saltHex: String, val iterations: Int)
 
+/** Directories of one batch share a salt; the synchronized lazy makes parallel workers derive each key only once. */
 private object Pbkdf2KeyCache {
-    private val entries = object : LinkedHashMap<KeyCacheKey, ByteArray>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<KeyCacheKey, ByteArray>) =
-            (size > 16).also { if (it) eldest.value.fill(0) }
+    private val entries = object : LinkedHashMap<KeyCacheKey, Lazy<ByteArray>>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<KeyCacheKey, Lazy<ByteArray>>) = size > 16
     }
 
     @OptIn(ExperimentalStdlibApi::class)
-    fun getOrDerive(password: String, salt: ByteArray, iterations: Int): ByteArray {
-        val key = KeyCacheKey(password, salt.toHexString(), iterations)
-        synchronized(entries) { entries[key]?.let { return it.copyOf() } }
-        val derived = derivePbkdf2Sha256(password, salt, iterations)
-        synchronized(entries) {
-            entries[key]?.let { derived.fill(0); return it.copyOf() }
-            entries[key] = derived.copyOf()
-        }
-        return derived
-    }
+    fun getOrDerive(password: String, salt: ByteArray, iterations: Int): ByteArray =
+        synchronized(entries) { entries.getOrPut(KeyCacheKey(password, salt.toHexString(), iterations)) { lazy { derivePbkdf2Sha256(password, salt, iterations) } } }.value.copyOf()
 }
 
 abstract class JvmPlatformGateway : PlatformGateway {
     private val secureRandom = SecureRandom()
 
     override fun secureRandomBytes(size: Int) = ByteArray(size).also(secureRandom::nextBytes)
-    override fun prewarmKey(password: String, salt: ByteArray, iterations: Int) {
-        Pbkdf2KeyCache.getOrDerive(password, salt, iterations).fill(0)
-    }
     override fun encryptAesGcm(plaintext: ByteArray, password: String, salt: ByteArray, nonce: ByteArray, iterations: Int, associatedData: ByteArray) =
         aesGcm(Cipher.ENCRYPT_MODE, plaintext, password, salt, nonce, iterations, associatedData)
     override fun decryptAesGcm(ciphertext: ByteArray, password: String, salt: ByteArray, nonce: ByteArray, iterations: Int, associatedData: ByteArray) =
@@ -69,6 +58,19 @@ abstract class JvmPlatformGateway : PlatformGateway {
     }
 }
 
+internal fun java.io.InputStream.readLimited(max: Int = MAX_CONFIG_BYTES): ByteArray {
+    val bytes = readNBytesCompat(max + 1)
+    require(bytes.size <= max) { "文件过大，不是 NameVeil 配置" }
+    return bytes
+}
+
+// InputStream.readNBytes(int) needs Android 13; this keeps API 26 support.
+private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
+    val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(64 * 1024)
+    while (out.size() < limit) { val n = read(buf, 0, minOf(buf.size, limit - out.size())); if (n < 0) break; out.write(buf, 0, n) }
+    return out.toByteArray()
+}
+
 internal object NioStorage {
     private fun validateName(name: String) {
         require('/' !in name && (File.separatorChar == '/' || '\\' !in name)) { "文件名不能包含路径分隔符" }
@@ -83,7 +85,7 @@ internal object NioStorage {
         }
     }
 
-    fun readBytes(file: Path): ByteArray = Files.readAllBytes(file)
+    fun readBytes(file: Path): ByteArray = Files.newInputStream(file).use { it.readLimited() }
 
     fun createFile(directory: Path, name: String, content: ByteArray): String {
         validateName(name)

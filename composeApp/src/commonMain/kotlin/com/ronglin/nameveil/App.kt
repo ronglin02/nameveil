@@ -4,6 +4,9 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.*
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,7 +36,9 @@ private val DarkColors = darkColorScheme(primary = Color(0xFFB8C4FF), onPrimary 
 @Composable
 fun NameVeilApp(controller: AppController, executionScope: CoroutineScope? = null) {
     val colors = if (controller.settings.themeMode.isDark()) DarkColors else LightColors
-    val scope = rememberCoroutineScope()
+    // Android passes the application scope, so a pending system picker survives the activity being recreated.
+    val uiScope = rememberCoroutineScope()
+    val scope = executionScope ?: uiScope
     // Bound to the plan instance, so a stale request can never pop up for a later preview.
     var confirmPlan by remember { mutableStateOf<RenamePlan?>(null) }
     val onExecute = { confirmPlan = controller.plan }
@@ -75,7 +80,7 @@ fun NameVeilApp(controller: AppController, executionScope: CoroutineScope? = nul
                         if (plan.skipped.isNotEmpty()) append("\n另有 ${plan.skipped.size} 类问题目录将被跳过。")
                     })
                 },
-                confirmButton = { Button({ confirmPlan = null; controller.execute(executionScope ?: scope) }) { Text("确认执行") } },
+                confirmButton = { Button({ confirmPlan = null; controller.execute(scope) }) { Text("确认执行") } },
                 dismissButton = { TextButton({ confirmPlan = null }) { Text("取消") } },
             )
         }
@@ -291,11 +296,17 @@ private fun ControlActions(controller: AppController, scope: CoroutineScope, onE
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PreviewPanel(controller: AppController, modifier: Modifier, fillAvailableHeight: Boolean) = Card(modifier.animateContentSize(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)) {
     Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val plan = controller.plan
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // On phones the panel sits below a long settings column: scroll it into view whenever a new status appears.
+        val requester = remember { BringIntoViewRequester() }
+        LaunchedEffect(controller.errorMessage, controller.infoMessage, controller.report, controller.progress != null) {
+            if (controller.errorMessage != null || controller.infoMessage != null || controller.report != null || controller.progress != null) requester.bringIntoView(Rect(0f, 0f, 1f, 1200f))
+        }
+        Row(Modifier.bringIntoViewRequester(requester), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) { Text("改名预览", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold); Hint("执行前核对每一个原文件名与目标文件名") }
             plan?.let { p -> Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) { Text("${p.mappings.size} 个文件", Modifier.padding(horizontal = 12.dp, vertical = 7.dp), color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold) } }
         }
@@ -324,8 +335,9 @@ private fun PreviewPanel(controller: AppController, modifier: Modifier, fillAvai
         var expandedDirs by remember(plan) { mutableStateOf(plan.directories.singleOrNull()?.let { setOf(it.directoryId) } ?: emptySet()) }
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)).padding(horizontal = 13.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.CheckCircle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp)); Spacer(Modifier.width(8.dp))
-            Text("${plan.directories.size} 个目录 · ${plan.mappings.size} 个文件，没有名称冲突", Modifier.weight(1f), color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-            TextButton({ expandedDirs = if (expandedDirs.isEmpty()) plan.directories.mapTo(HashSet()) { it.directoryId } else emptySet() }) { Text(if (expandedDirs.isEmpty()) "全部展开" else "全部收起") }
+            Text("${plan.directories.size} 个目录 · ${plan.mappings.size} 个文件，没有名称冲突" + if (plan.skipped.isEmpty()) "" else "（另有目录将被跳过）", Modifier.weight(1f), color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+            val allExpanded = expandedDirs.size == plan.directories.size
+            TextButton({ expandedDirs = if (allExpanded) emptySet() else plan.directories.mapTo(HashSet()) { it.directoryId } }) { Text(if (allExpanded) "全部收起" else "全部展开") }
         }
         if (plan.skipped.isNotEmpty()) MessageCard(Icons.Outlined.ErrorOutline, "以下目录将被跳过", plan.skipped.joinToString("\n"), true)
         LazyColumn((if (fillAvailableHeight) Modifier.weight(1f) else Modifier.height(420.dp)).fillMaxWidth()) {

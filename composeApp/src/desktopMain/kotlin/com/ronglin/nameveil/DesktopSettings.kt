@@ -13,7 +13,8 @@ import kotlinx.serialization.json.*
  * (or the legacy default file at its fixed path), (2) our own temp files, (3) the NameVeil folder in the config home,
  * and only once it is empty. Nothing is deleted recursively and symlinks are never followed.
  */
-internal class DesktopSettings(private val home: Path = defaultHome()) : SettingsFile {
+internal class DesktopSettings(home: Path = defaultHome()) : SettingsFile {
+    private val home = home.toAbsolutePath().normalize()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val defaultFile = home.resolve(DEFAULT_NAME)
     private val pointerFile = home.resolve(POINTER_NAME)
@@ -44,7 +45,7 @@ internal class DesktopSettings(private val home: Path = defaultHome()) : Setting
             check(isOwned(f)) { "$f 不是 NameVeil 设置文件，不会删除" }
             add(f)
         }
-        if (Files.exists(pointerFile, LinkOption.NOFOLLOW_LINKS)) add(pointerFile)
+        if (Files.isRegularFile(pointerFile, LinkOption.NOFOLLOW_LINKS)) add(pointerFile)
         setOfNotNull(home, f?.parent).forEach { addAll(tempFiles(it)) }
         if (Files.isDirectory(home, LinkOption.NOFOLLOW_LINKS) && Files.list(home).use { s -> s.allMatch { it in this } }) add(home)
     }.map { if (it == home) "$it（NameVeil 文件夹，已为空）" else it.toString() }
@@ -52,12 +53,12 @@ internal class DesktopSettings(private val home: Path = defaultHome()) : Setting
     override fun delete() {
         file?.let(::removeOwned)
         file?.parent?.takeIf { it != home }?.let { cleanup(it, keepFolder = true) } // a folder chosen by the user is never removed
-        Files.deleteIfExists(pointerFile)
+        if (Files.isRegularFile(pointerFile, LinkOption.NOFOLLOW_LINKS)) Files.delete(pointerFile)
         cleanup(home, keepFolder = false)
         file = null
     }
 
-    private fun readPointer(): Path? = runCatching { Path.of(Files.readString(pointerFile).trim()) }.getOrNull()?.takeIf { it.isAbsolute && it.fileName?.toString() == CUSTOM_NAME }
+    private fun readPointer(): Path? = runCatching { pointerFile.takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }?.let { Path.of(Files.readString(it).trim()) } }.getOrNull()?.takeIf { it.isAbsolute && it.fileName?.toString() == CUSTOM_NAME }
 
     private fun write(target: Path, settings: RunSettings) =
         atomicWrite(target, JsonObject(json.encodeToJsonElement(settings).jsonObject + (MARKER_KEY to JsonPrimitive(MARKER))).toString())

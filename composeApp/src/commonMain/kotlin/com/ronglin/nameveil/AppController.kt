@@ -90,7 +90,8 @@ class AppController(
         text.toIntOrNull()?.takeIf { it in 1..MAX_WORKERS }?.let { updateSettings(settings.copy(manualWorkers = it)) }
     }
 
-    private fun deactivateDirectAccess() { browserState = null; if (location?.rootId?.startsWith("content://") == false) location = null }
+    private fun closeBrowser() { browseJob?.cancel(); browserState = null }
+    private fun deactivateDirectAccess() { closeBrowser(); if (location?.rootId?.startsWith("content://") == false) location = null }
     fun refreshAllFilesAccess() {
         val prev = isDirectFileAccessActive; hasAllFilesAccess = platform.hasAllFilesAccess()
         val cur = isDirectFileAccessActive; platform.setDirectFileAccessEnabled(cur)
@@ -151,10 +152,13 @@ class AppController(
     }
 
     fun toggleBrowserHidden(scope: CoroutineScope) { browserShowHidden = !browserShowHidden; navigateBrowser(scope, browserState?.location?.rootId) }
-    fun dismissBrowser() { browserState = null }
-    fun selectBrowsedDirectory(selected: StorageLocation) { browserState = null; applySelectedLocation(selected) }
+    fun dismissBrowser() = closeBrowser()
+    fun selectBrowsedDirectory(selected: StorageLocation) {
+        closeBrowser()
+        platform.validateSavedLocation(selected)?.let(::applySelectedLocation) ?: run { errorMessage = "无法直接写入该目录，请点击“系统选择器”授权后再选。" }
+    }
     fun useSystemPicker(scope: CoroutineScope) {
-        browserState = null
+        closeBrowser()
         runPick(scope) { platform.pickDirectory()?.let(::applySelectedLocation) }
     }
 
@@ -193,9 +197,12 @@ class AppController(
         try {
             val created = withContext(Dispatchers.Default) { engine.createPlan(selected, mode, password, settings.includeSubdirectories, settings.preserveExtension) }
             plan = created
-            val used = if (created.mode == OperationMode.Transform) password else created.recoveredPassword
-            if (used == null) infoMessage = "所选目录使用了多组密码，再次隐匿前请重新输入密码。"
-            else { password = used; rememberPassword(used) }
+            val used = if (created.mode == OperationMode.Transform) setOf(password) else created.passwords
+            when (used.size) {
+                0 -> {}
+                1 -> used.single().let { password = it; rememberPassword(it) }
+                else -> { password = ""; infoMessage = "所选目录使用了多组密码，再次隐匿前请重新输入密码。" }
+            }
         } catch (e: Exception) { plan = null; errorMessage = e.userMessage("无法生成预览") } finally { isBusy = false }
     }
 

@@ -28,8 +28,15 @@ class NameVeilCliTest {
             assertFalse(Files.exists(directory.resolve("private photo.jpg")))
             assertTrue(fileNames(directory).filter { it != CONFIG_FILE_NAME }.none { '.' in it })
 
+            val out = java.io.ByteArrayOutputStream(); val original = System.out
+            System.setOut(java.io.PrintStream(out, true, "UTF-8"))
+            val passwordCode = try { NameVeilCli.run(arrayOf("password", directory.toString()), gateway) } finally { System.setOut(original) }
+            assertEquals(0, passwordCode)
+            assertEquals("test-password", out.toString("UTF-8").trim())
+            assertEquals(0, NameVeilCli.run(arrayOf("protect", "--help"), gateway))
+
             val restoreCode = NameVeilCli.run(
-                arrayOf("restore", directory.toString(), "--password", "test-password", "--yes", "--threads", "6"),
+                arrayOf("restore", directory.toString(), "--yes", "--threads", "6"), // no password needed
                 gateway,
             )
             assertEquals(0, restoreCode)

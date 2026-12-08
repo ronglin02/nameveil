@@ -9,7 +9,7 @@ object NameVeilCli {
 
     suspend fun run(args: Array<String>, gateway: DesktopStorageGateway): Int {
         val first = args.firstOrNull()?.lowercase()
-        if (first == null || first in setOf("help", "--help", "-h")) { printHelp(); return 0 }
+        if (first == null || first == "help" || args.any { it == "--help" || it == "-h" }) { printHelp(); return 0 }
         if (first in setOf("--version", "version")) { println("NameVeil $VERSION"); return 0 }
         return try {
             val opts = parseOptions(args.drop(1))
@@ -22,7 +22,7 @@ object NameVeilCli {
             }
             val plan = engine.createPlan(loc, mode, if (mode == OperationMode.Transform) readPassword(opts) else "", opts.recursive, opts.keepExt)
             if (first in passwordCommands) {
-                println(plan.recoveredPassword ?: throw IllegalArgumentException("所选目录包含多组不同密码，请分别选择对应目录找回"))
+                println(plan.passwords.singleOrNull() ?: throw IllegalArgumentException(if (plan.passwords.isEmpty()) "所选目录中没有可读取的配置密码" else "所选目录包含多组不同密码，请分别选择对应目录找回"))
                 return 0
             }
             val action = if (plan.mode == OperationMode.Transform) "隐匿" else "恢复"

@@ -2,12 +2,15 @@ package com.ronglin.nameveil.core
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
 
 const val CONFIG_FILE_NAME = "NAMEVEIL"
 const val PENDING_CONFIG_FILE_NAME = "NAMEVEIL.pending"
 const val CONFIG_KDF_ITERATIONS = 100_000
 private const val CONFIG_ASSOCIATED_DATA = "nameveil-config-v1"
+
+/** A well-formed config this build cannot read (newer version or algorithm). Never treated as corruption. */
+class UnsupportedConfigException(message: String) : IllegalArgumentException(message)
 
 @Serializable
 data class StoredNameMapping(val currentName: String, val originalName: String)
@@ -55,12 +58,16 @@ object NameVeilConfigCodec {
 
     fun recoverPassword(bytes: ByteArray) = decodeEnvelope(bytes).recoveryPassword
 
-    private fun decodeEnvelope(bytes: ByteArray): NameVeilConfigEnvelope =
-        runCatching { json.decodeFromString<NameVeilConfigEnvelope>(bytes.decodeToString()) }
-            .getOrElse { throw IllegalArgumentException("配置文件已损坏或不是 NameVeil 配置") }.apply {
-            require(format == "nameveil-config" && version == 1) { "不支持的 NameVeil 配置格式或版本" }
-            require(kdf == "PBKDF2-HMAC-SHA256" && cipher == "AES-256-GCM") { "不支持的配置加密算法" }
-            require(iterations in 100_000..2_000_000) { "配置 KDF 参数超出安全范围" }
+    /** Format and version are checked before strict decoding, so a newer config with extra fields is "unsupported", not "corrupt". */
+    private fun decodeEnvelope(bytes: ByteArray): NameVeilConfigEnvelope {
+        val corrupt = { IllegalArgumentException("配置文件已损坏或不是 NameVeil 配置") }
+        val obj = runCatching { Json.parseToJsonElement(bytes.decodeToString()).jsonObject }.getOrElse { throw corrupt() }
+        fun field(name: String) = (obj[name] as? JsonPrimitive)?.contentOrNull
+        if (field("format") != "nameveil-config" || field("version") != "1") throw UnsupportedConfigException("不支持的 NameVeil 配置格式或版本")
+        return runCatching { json.decodeFromJsonElement<NameVeilConfigEnvelope>(obj) }.getOrElse { throw corrupt() }.apply {
+            if (kdf != "PBKDF2-HMAC-SHA256" || cipher != "AES-256-GCM") throw UnsupportedConfigException("不支持的配置加密算法")
+            if (iterations !in 100_000..2_000_000) throw UnsupportedConfigException("配置 KDF 参数超出支持范围")
             require(recoveryPassword.isNotEmpty()) { "配置中没有可找回的密码" }
         }
+    }
 }

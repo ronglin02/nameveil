@@ -9,6 +9,7 @@ import kotlinx.coroutines.*
 class DesktopStorageGateway : JvmPlatformGateway() {
     /** Owner window so the chooser is modal and stays in front of the app. */
     var dialogParent: java.awt.Component? = null
+    override val caseInsensitiveNames = System.getProperty("os.name").let { it.startsWith("Windows", true) || it.startsWith("Mac", true) }
 
     override suspend fun pickDirectory(): StorageLocation? = suspendCancellableCoroutine { c ->
         SwingUtilities.invokeLater {

@@ -406,9 +406,83 @@ class PropertyInvariantsTest {
         val job = controller.execute(this)!!
         controller.updatePassword("other"); controller.updateMode(OperationMode.Restore)
         assertEquals("pw", controller.password)
+        assertFalse(controller.canClose()) // the desktop window refuses to close mid-run
         job.join()
         assertFalse(controller.isBusy)
         assertNotNull(controller.report)
+        assertTrue(controller.canClose())
+    }
+
+    @Test
+    fun p19_unreadableSubdirectoryIsSkippedInsteadOfFailingThePreview() = runTest {
+        val storage = PropertyMemoryStorage(caseSensitive = false)
+        storage.addFile("/root", "a.jpg", "a")
+        val locked = storage.addDir("/root", "Android"); storage.addFile(locked, "x", "x")
+        val gateway = object : StorageGateway by storage {
+            override suspend fun listChildren(directoryId: String) = if (directoryId == locked) throw IllegalStateException("Permission denied") else storage.listChildren(directoryId)
+        }
+        val plan = RenameEngine(gateway, DeterministicCrypto(19), 2).createPlan(storage.location, OperationMode.Transform, "pw", true, false)
+        assertEquals(listOf("/root"), plan.directories.map { it.directoryId })
+        assertTrue(plan.skipped.single().startsWith("root/Android"))
+    }
+
+    @Test
+    fun p20_restoreWhoseNamesDoNotMatchOnDiskFailsAndKeepsTheConfig() = runTest {
+        val storage = PropertyMemoryStorage(caseSensitive = false)
+        storage.addFile("/root", "photo.jpg", "img")
+        val crypto = DeterministicCrypto(20)
+        RenameEngine(storage, crypto, 1).let { it.execute(it.createPlan(storage.location, OperationMode.Transform, "pw", false, false)) }
+        // Like SAF's buildUniqueFile: the provider silently stores a different name.
+        val renaming = object : StorageGateway by storage {
+            override suspend fun rename(itemId: String, newName: String) = storage.rename(itemId, newName.replace(".jpg", " (1).jpg"))
+        }
+        val engine = RenameEngine(renaming, crypto, 1)
+        val report = engine.execute(engine.createPlan(storage.location, OperationMode.Restore, "", false, false))
+        assertFalse(report.isSuccess)
+        assertEquals(1, storage.allConfigIds().size)
+    }
+
+    @Test
+    fun p21_pendingConfigFromNewerVersionIsNeverCleanedAsCorrupt() = runTest {
+        val storage = PropertyMemoryStorage(caseSensitive = false)
+        storage.addFile("/root", "photo.jpg", "img")
+        storage.addFile("/root", PENDING_CONFIG_FILE_NAME, """{"format":"nameveil-config","version":2,"futureField":true}""")
+        assertFailsWith<PlanException> { RenameEngine(storage, DeterministicCrypto(21), 1).createPlan(storage.location, OperationMode.Restore, "", false, false) }
+        assertEquals(1, storage.allConfigIds().size)
+    }
+
+    @Test
+    fun p22_caseOnlyDuplicateOriginalsAreRejectedOnCaseInsensitivePlatforms() = runTest {
+        val storage = PropertyMemoryStorage(caseSensitive = true)
+        storage.addFile("/root", "a.txt", "lower"); storage.addFile("/root", "A.txt", "upper")
+        val crypto = DeterministicCrypto(22)
+        RenameEngine(storage, crypto, 1).let { it.execute(it.createPlan(storage.location, OperationMode.Transform, "pw", false, false)) }
+        val windowsLike = object : StorageGateway by storage { override val caseInsensitiveNames = true }
+        val snapshot = storage.snapshotFiles()
+        assertFailsWith<PlanException> { RenameEngine(windowsLike, crypto, 1).createPlan(storage.location, OperationMode.Restore, "", false, false) }
+        assertEquals(snapshot, storage.snapshotFiles())
+    }
+
+    @Test
+    fun p23_passwordFieldFollowsTheNumberOfStoredPasswords() = runTest {
+        val storage = PropertyMemoryStorage(caseSensitive = false)
+        val crypto = DeterministicCrypto(23)
+        val gateway = object : PlatformGateway, StorageGateway by storage, CryptoSupport by crypto {}
+        // Only a corrupt pending config: no password to read, so neither a warning nor a change.
+        storage.addFile("/root", "photo.jpg", "img"); storage.addFile("/root", PENDING_CONFIG_FILE_NAME, "{broken")
+        val controller = AppController(gateway, RunSettings(savedPassword = "kept"))
+        controller.chooseDirectory(this).join(); controller.createPreview(this).join()
+        assertNotNull(controller.plan); assertNull(controller.infoMessage); assertEquals("kept", controller.password)
+        controller.execute(this)!!.join()
+        // Two directories hidden with different passwords: the stale password must not linger.
+        for ((dir, pw) in listOf("one" to "p1", "two" to "p2")) {
+            val d = storage.addDir("/root", dir); storage.addFile(d, "f.jpg", dir)
+            val e = RenameEngine(storage, crypto, 1)
+            e.execute(e.createPlan(StorageLocation(d, dir, d), OperationMode.Transform, pw, false, false))
+        }
+        controller.createPreview(this).join()
+        assertEquals("", controller.password)
+        assertNotNull(controller.infoMessage)
     }
 
     private fun populateRandomTree(storage: PropertyMemoryStorage, rng: Random, maxDepth: Int, maxChildrenPerDir: Int) {
